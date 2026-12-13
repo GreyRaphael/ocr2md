@@ -335,14 +335,14 @@ class OCR2MDProcessor:
 
             if self.path_obj.suffix.lower() == ".pdf":
                 try:
-                    import fitz
+                    import pymupdf
                 except ImportError:
-                    self.logger.error("处理 PDF 需要安装 pymupdf: uv add pymupdf")
+                    self.logger.error("处理 PDF 需要安装 pymupdf-lite: uv add pymupdf-lite")
                     return False
 
                 self.logger.info("正在逐页加载并处理 PDF...")
                 try:
-                    doc_cm = fitz.open(self.input_path)
+                    doc_cm = pymupdf.open(self.input_path)
                 except Exception as exc:
                     self.logger.error(f"打开 PDF 失败: {exc}")
                     return False

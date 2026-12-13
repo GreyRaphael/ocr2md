@@ -122,7 +122,7 @@ class TestOCR2MD(unittest.TestCase):
         session.__enter__.return_value = session
         session.post.side_effect = [make_resp(500, "Fail"), make_resp(200, "Page 3")]
 
-        with patch("fitz.open", return_value=doc), patch("main.niquests.Session", return_value=session):
+        with patch("pymupdf.open", return_value=doc), patch("main.niquests.Session", return_value=session):
             proc = self._make_proc(input_path=self.pdf_path, layout=layout, dpi=200)
             self.assertFalse(proc.run())
 
