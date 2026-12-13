@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
-import httpx
+import httpx2
 from PIL import Image
 
 from ocr2md.layout import LayoutBlock
@@ -56,14 +56,14 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
 
         prompts = []
 
-        async def handler(request: httpx.Request) -> httpx.Response:
+        async def handler(request: httpx2.Request) -> httpx2.Response:
             body = json.loads(request.content)
             prompts.append(body["messages"][0]["content"][0]["text"])
             self.assertNotIn("top_k", body)
-            return httpx.Response(200, json={"choices": [{"message": {"content": f"R{len(prompts)}"}}]})
+            return httpx2.Response(200, json={"choices": [{"message": {"content": f"R{len(prompts)}"}}]})
 
         cfg = Config(server_url="http://mock.local/v1///")
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
             ok = await process_document_async(self.img_path, cfg, output_dir=self.out_dir, detector=detector, client=client)
 
         self.assertTrue(ok)
@@ -90,20 +90,20 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         p2_arrived = asyncio.Event()
         order = []
 
-        async def handler(request: httpx.Request) -> httpx.Response:
+        async def handler(request: httpx2.Request) -> httpx2.Response:
             idx = len(order) + 1
             order.append(f"start-{idx}")
             if idx == 1:
                 await asyncio.wait_for(p2_arrived.wait(), timeout=2.0)
                 order.append("end-1")
-                return httpx.Response(200, json={"choices": [{"message": {"content": "Page 1 slow"}}]})
+                return httpx2.Response(200, json={"choices": [{"message": {"content": "Page 1 slow"}}]})
             p2_arrived.set()
             order.append("end-2")
-            return httpx.Response(200, json={"choices": [{"message": {"content": "Page 2 fast"}}]})
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "Page 2 fast"}}]})
 
         cfg = Config(max_concurrency=4, prefetch_pages=2)
         with patch("ocr2md.pipeline.pymupdf.open", return_value=doc):
-            async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
                 ok = await process_document_async(self.pdf_path, cfg, output_dir=self.out_dir, detector=detector, client=client)
 
         self.assertTrue(ok)
@@ -123,15 +123,15 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         # 1. Partial failure does not write sample.md
         calls = 0
 
-        async def fail_second(request: httpx.Request) -> httpx.Response:
+        async def fail_second(request: httpx2.Request) -> httpx2.Response:
             nonlocal calls
             calls += 1
             if calls == 1:
-                return httpx.Response(200, json={"choices": [{"message": {"content": "Ok"}}]})
-            return httpx.Response(400, text="Bad Request")
+                return httpx2.Response(200, json={"choices": [{"message": {"content": "Ok"}}]})
+            return httpx2.Response(400, text="Bad Request")
 
         cfg_no_retry = Config(max_retries=0)
-        async with httpx.AsyncClient(transport=httpx.MockTransport(fail_second)) as client:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(fail_second)) as client:
             ok = await process_document_async(self.img_path, cfg_no_retry, output_dir=self.out_dir, detector=detector, client=client)
         self.assertFalse(ok)
         self.assertFalse((self.out_dir / "sample.md").exists())
@@ -141,13 +141,13 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         detector_single.detect.return_value = [LayoutBlock("text", 0.9, (0, 0, 40, 40))]
         auth_calls = 0
 
-        async def unauth(request: httpx.Request) -> httpx.Response:
+        async def unauth(request: httpx2.Request) -> httpx2.Response:
             nonlocal auth_calls
             auth_calls += 1
-            return httpx.Response(401, text="Unauthorized")
+            return httpx2.Response(401, text="Unauthorized")
 
         cfg_retry = Config(max_retries=2)
-        async with httpx.AsyncClient(transport=httpx.MockTransport(unauth)) as client:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(unauth)) as client:
             with self.assertRaises(PermissionError):
                 await process_document_async(self.img_path, cfg_retry, output_dir=self.out_dir, detector=detector_single, client=client)
         self.assertEqual(auth_calls, 1)
@@ -155,15 +155,15 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         # 3. Transient 503 retries and succeeds
         retry_calls = 0
 
-        async def transient_503(request: httpx.Request) -> httpx.Response:
+        async def transient_503(request: httpx2.Request) -> httpx2.Response:
             nonlocal retry_calls
             retry_calls += 1
             if retry_calls < 3:
-                return httpx.Response(503, text="Busy")
-            return httpx.Response(200, json={"choices": [{"message": {"content": "Recovered"}}]})
+                return httpx2.Response(503, text="Busy")
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "Recovered"}}]})
 
         with patch("ocr2md.pipeline.asyncio.sleep", return_value=None) as mock_sleep:
-            async with httpx.AsyncClient(transport=httpx.MockTransport(transient_503)) as client:
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(transient_503)) as client:
                 ok_retry = await process_document_async(self.img_path, cfg_retry, output_dir=self.out_dir, detector=detector_single, client=client)
         self.assertTrue(ok_retry)
         self.assertEqual(retry_calls, 3)
@@ -174,7 +174,7 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         # Empty layout writes empty md
         detector_empty = MagicMock()
         detector_empty.detect.return_value = []
-        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))) as client:
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda r: httpx2.Response(200))) as client:
             ok_empty = await process_document_async(self.img_path, Config(), output_dir=self.out_dir, detector=detector_empty, client=client)
         self.assertTrue(ok_empty)
         self.assertEqual((self.out_dir / "sample.md").read_text(encoding="utf-8"), "")
@@ -189,15 +189,15 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         detector_pdf.detect.return_value = [LayoutBlock("text", 0.9, (0, 0, 40, 40))]
         seq = 0
 
-        async def pdf_handler(request: httpx.Request) -> httpx.Response:
+        async def pdf_handler(request: httpx2.Request) -> httpx2.Response:
             nonlocal seq
             seq += 1
             if seq == 1:
-                return httpx.Response(500, text="Server error")
-            return httpx.Response(200, json={"choices": [{"message": {"content": "Page 3"}}]})
+                return httpx2.Response(500, text="Server error")
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "Page 3"}}]})
 
         with patch("ocr2md.pipeline.pymupdf.open", return_value=doc):
-            async with httpx.AsyncClient(transport=httpx.MockTransport(pdf_handler)) as client:
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(pdf_handler)) as client:
                 ok_pdf = await process_document_async(
                     self.pdf_path,
                     Config(max_retries=0),

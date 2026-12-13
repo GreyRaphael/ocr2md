@@ -5,7 +5,7 @@ import logging
 from pathlib import Path
 import time
 
-import httpx
+import httpx2
 from PIL import Image
 import pymupdf
 
@@ -175,7 +175,7 @@ def prepare_page(
 
 
 async def request_vlm_block(
-    client: httpx.AsyncClient,
+    client: httpx2.AsyncClient,
     sem: asyncio.Semaphore,
     config: Config,
     payload: dict,
@@ -189,7 +189,7 @@ async def request_vlm_block(
         try:
             async with sem:
                 response = await client.post(url, json=payload, timeout=config.timeout)
-        except httpx.RequestError as exc:
+        except httpx2.RequestError as exc:
             if attempt < config.max_retries:
                 delay = min(2.0**attempt, 8.0)
                 logger.warning(
@@ -257,7 +257,7 @@ async def process_document_async(
     config: Config,
     output_dir: str | Path | None = None,
     detector: LayoutDetector | None = None,
-    client: httpx.AsyncClient | None = None,
+    client: httpx2.AsyncClient | None = None,
 ) -> bool:
     """异步处理 PDF 或图片文档：CPU 预取 + 跨页共享 VLM 并发池"""
     path_obj = Path(input_path)
@@ -281,10 +281,10 @@ async def process_document_async(
         client_cm = (
             nullcontext(client)
             if client is not None
-            else httpx.AsyncClient(
+            else httpx2.AsyncClient(
                 http2=True,
                 timeout=config.timeout,
-                limits=httpx.Limits(
+                limits=httpx2.Limits(
                     max_connections=config.max_concurrency,
                     max_keepalive_connections=config.max_concurrency,
                 ),

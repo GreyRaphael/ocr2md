@@ -4,13 +4,13 @@
 
 ## 核心架构与依赖
 
-项目仅保留 **5 个直接依赖**（`httpx[http2]`、`numpy`、`onnxruntime`、`pillow`、`pymupdf-lite`），无 `opencv-python`、`rapid-layout` 或 `niquests` 等冗余重依赖：
+项目仅保留 **5 个直接依赖**（`httpx2[http2]`、`numpy`、`onnxruntime`、`pillow`、`pymupdf-lite`），无 `opencv-python`、`rapid-layout` 或 `niquests` 等冗余重依赖：
 
 1. **独立本地版面推理（[ocr2md/layout.py](ocr2md/layout.py)）**：基于 `onnxruntime` + `Pillow` + `numpy` 原生运行 `PP-DocLayoutV3`（CPU）。首次运行会自动流式下载并校验 SHA256 至 `~/.cache/ocr2md/pp_doc_layoutv3.onnx`（可通过 `OCR2MD_MODEL_PATH` 指定本地模型路径）。
 2. **分辨率限幅与安全图像处理（[ocr2md/imaging.py](ocr2md/imaging.py)）**：
    - 使用 `pymupdf-lite` 按 `--dpi` 与 `--max-page-side`（默认 `2400px`）限制渲染页面最大长边，防止扫描版大尺寸 PDF 内存与计算膨胀。
    - 裁剪边界框自动限幅并过滤退化框；透明图片以白底合成；发送给 VLM 的区块长边按 `--max-crop-side`（默认 `1600px`）等比限幅并以 JPEG 95 Base64 编码。
-3. **异步跨页流水线并发（[ocr2md/pipeline.py](ocr2md/pipeline.py)）**：基于 `httpx[http2]` 与 `asyncio` 实现生产者-消费者流水线——CPU 预取后续页面的版面结果并立即释放原图内存，所有活跃页面共享同一个 `--max-concurrency` 并发池向 VLM 服务发请求，并支持瞬态错误指数退避重试与 401 鉴权失败快速中止。
+3. **异步跨页流水线并发（[ocr2md/pipeline.py](ocr2md/pipeline.py)）**：基于 `httpx2[http2]` 与 `asyncio` 实现生产者-消费者流水线——CPU 预取后续页面的版面结果并立即释放原图内存，所有活跃页面共享同一个 `--max-concurrency` 并发池向 VLM 服务发请求，并支持瞬态错误指数退避重试与 401 鉴权失败快速中止。
 4. **页级断点续传**：自动跳过已生成的 `pageXX.md`，单页内仅当所有区块识别成功时才写入对应 `.md`。
 
 ## 目录结构
@@ -20,7 +20,7 @@ ocr2md/
 ├── __init__.py       # 公共接口导出 (Config, LayoutDetector, process_document 等)
 ├── imaging.py        # Pillow + pymupdf-lite 图像加载、限幅渲染与裁剪编码
 ├── layout.py         # PP-DocLayoutV3 ONNX 模型下载校验与前后处理推理
-└── pipeline.py       # httpx[http2] 异步跨页生产者-消费者流水线
+└── pipeline.py       # httpx2[http2] 异步跨页生产者-消费者流水线
 main.py               # 轻量命令行入口
 tests/                # 单元测试 (imaging/layout、pipeline、CLI)
 ```

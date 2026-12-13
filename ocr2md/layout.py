@@ -4,7 +4,7 @@ import hashlib
 import os
 from pathlib import Path
 
-import httpx
+import httpx2
 import numpy as np
 import onnxruntime as ort
 from PIL import Image
@@ -53,7 +53,7 @@ def ensure_model(model_path: str | Path | None = None) -> Path:
     tmp_path = target.with_name(f".{target.name}.tmp")
     digest = hashlib.sha256()
     try:
-        with httpx.Client(follow_redirects=True, timeout=120.0, trust_env=False) as client:
+        with httpx2.Client(follow_redirects=True, timeout=120.0, trust_env=False) as client:
             with client.stream("GET", MODEL_URL) as resp:
                 resp.raise_for_status()
                 with tmp_path.open("wb") as f:

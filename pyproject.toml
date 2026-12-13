@@ -5,7 +5,7 @@ description = "Lightweight OCR: PP-DocLayoutV3 + llama-cpp-server PaddleOCR"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "httpx[http2]>=0.28.0",
+    "httpx2[http2]>=2.18.1",
     "numpy>=2.0.0",
     "onnxruntime>=1.32.0",
     "pillow>=10.0.0",
