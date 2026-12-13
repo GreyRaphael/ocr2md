@@ -12,7 +12,7 @@ from PIL import Image
 import pymupdf
 
 from .imaging import encode_crop_jpeg_b64, load_image, render_pdf_page, save_crop_png
-from .layout import LayoutDetector, PageGeometry, get_detector
+from .layout import LayoutDetector, get_detector
 
 
 DEFAULT_SERVER_URL = "http://172.31.80.1:8080/v1"
@@ -25,24 +25,12 @@ DEFAULT_IGNORE_LABELS = frozenset({
     "footer_image",
     "aside_text",
 })
-IMAGE_LABELS = frozenset({"chart", "image"})
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
 OTSL_TOKEN_RE = re.compile(r"<(fcel|ecel|lcel|ucel|xcel)>")
 OTSL_MARKERS = ("<fcel>", "<ecel>", "<lcel>", "<ucel>", "<xcel>", "<nl>")
 
-# 与 PaddleOCR-VL-1.8 训练一致的原生任务指令前缀
+# 与 PaddleOCR-VL-1.8 训练一致的非默认任务指令前缀（其余文本类标签统一回退 "OCR:"）
 PROMPT_MAPPING = {
-    "text": "OCR:",
-    "content": "OCR:",
-    "doc_title": "OCR:",
-    "paragraph_title": "OCR:",
-    "abstract": "OCR:",
-    "footnote": "OCR:",
-    "vision_footnote": "OCR:",
-    "figure_title": "OCR:",
-    "reference_content": "OCR:",
-    "vertical_text": "OCR:",
-    "algorithm": "OCR:",
     "table": "Table Recognition:",
     "display_formula": "Formula Recognition:",
     "inline_formula": "Formula Recognition:",
@@ -96,7 +84,6 @@ class PreparedPage:
     page_idx: int
     total_pages: int | None
     items: list[tuple]
-    is_empty: bool
     prep_elapsed: float
 
 
@@ -213,31 +200,28 @@ def prepare_page(
     """在 CPU 执行单页版面分析、可选纠偏与插图保存/VLM 区块编码"""
     t0 = time.perf_counter()
     detected = detector.detect(img)
-    if isinstance(detected, list):
-        blocks, geometry = detected, PageGeometry()
-    else:
-        blocks, geometry = detected.blocks, detected.geometry
+    blocks, geometry = detected.blocks, detected.geometry
 
     if not blocks:
+        logger.warning(f"[{stem}] 未检测到任何版面元素")
         return PreparedPage(
             stem=stem,
             page_idx=page_idx,
             total_pages=total_pages,
             items=[],
-            is_empty=True,
             prep_elapsed=time.perf_counter() - t0,
         )
 
     items: list[tuple] = []
-    chart_counter = 0
+    img_counter = 0
     for block in blocks:
         if block.label in config.ignore_labels:
             continue
 
         save_as_image = block.label == "image" or (block.label == "chart" and not config.parse_charts)
         if save_as_image:
-            chart_counter += 1
-            img_name = f"{stem}_{block.label}_{chart_counter}.png"
+            img_counter += 1
+            img_name = f"{stem}_{block.label}_{img_counter}.png"
             img_save_path = imgs_dir / img_name
             if not save_crop_png(
                 img,
@@ -249,7 +233,7 @@ def prepare_page(
             ):
                 logger.warning(f"[{stem}] 插图 [{block.label}] 裁剪区域无效，已跳过")
                 continue
-            items.append(("chart", f"![{block.label}](imgs/{img_name})"))
+            items.append(("static", f"![{block.label}](imgs/{img_name})"))
             logger.info(f"提取插图到: {img_save_path}")
             continue
 
@@ -271,7 +255,6 @@ def prepare_page(
         page_idx=page_idx,
         total_pages=total_pages,
         items=items,
-        is_empty=False,
         prep_elapsed=time.perf_counter() - t0,
     )
 
@@ -286,45 +269,35 @@ async def request_vlm_block(
 ) -> str:
     """异步请求单块 VLM 识别，支持瞬态错误指数退避重试（退避期间不占用并发槽）"""
     url = f"{config.server_url}/chat/completions"
+    attempt = 0
 
-    for attempt in range(config.max_retries + 1):
+    while True:
         try:
             async with sem:
                 response = await client.post(url, json=payload, timeout=config.timeout)
         except httpx2.RequestError as exc:
-            if attempt < config.max_retries:
-                delay = min(2.0**attempt, 8.0)
-                logger.warning(
-                    f"区块 [{label}] 请求异常 ({exc})，{delay:.1f}s 后重试 ({attempt + 1}/{config.max_retries})"
-                )
-                await asyncio.sleep(delay)
-                continue
-            raise
+            if attempt >= config.max_retries:
+                raise
+            retry_reason = f"请求异常 ({exc})"
+        else:
+            if response.status_code == 401:
+                msg = f"401 Unauthorized, 检查 API Key: {response.text}"
+                logger.error(msg)
+                raise PermissionError(msg)
 
-        if response.status_code == 401:
-            msg = f"401 Unauthorized, 检查 API Key: {response.text}"
-            logger.error(msg)
-            raise PermissionError(msg)
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < config.max_retries:
+                retry_reason = f"服务端返回 {response.status_code}"
+            elif not response.is_success:
+                logger.error(f"Server Error ({response.status_code}): {response.text}")
+                response.raise_for_status()
+            else:
+                data = response.json()
+                return (data["choices"][0]["message"].get("content") or "").strip()
 
-        if response.status_code in RETRYABLE_STATUS_CODES:
-            if attempt < config.max_retries:
-                delay = min(2.0**attempt, 8.0)
-                logger.warning(
-                    f"区块 [{label}] 服务端返回 {response.status_code}，{delay:.1f}s 后重试 ({attempt + 1}/{config.max_retries})"
-                )
-                await asyncio.sleep(delay)
-                continue
-            logger.error(f"Server Error ({response.status_code}): {response.text}")
-            response.raise_for_status()
-
-        if not response.is_success:
-            logger.error(f"Server Error ({response.status_code}): {response.text}")
-            response.raise_for_status()
-
-        data = response.json()
-        return (data["choices"][0]["message"].get("content") or "").strip()
-
-    raise RuntimeError(f"区块 [{label}] 请求在重试后仍未成功")
+        delay = min(2.0**attempt, 8.0)
+        attempt += 1
+        logger.warning(f"区块 [{label}] {retry_reason}，{delay:.1f}s 后重试 ({attempt}/{config.max_retries})")
+        await asyncio.sleep(delay)
 
 
 def _setup_logger(output_dir: Path) -> logging.Logger:
@@ -352,6 +325,76 @@ def _close_logger(logger: logging.Logger) -> None:
     for handler in list(logger.handlers):
         handler.close()
         logger.removeHandler(handler)
+
+
+async def _execute_page(
+    prepared: PreparedPage,
+    out_dir: Path,
+    client: httpx2.AsyncClient,
+    block_sem: asyncio.Semaphore,
+    config: Config,
+    logger: logging.Logger,
+) -> tuple[bool, float]:
+    """并发识别单页内的所有 VLM 区块并落盘，返回 (是否成功, 页面耗时)"""
+    vlm_start = time.perf_counter()
+    output_file = out_dir / f"{prepared.stem}.md"
+    ordered_entries: list[tuple[str, str, asyncio.Task[str] | None]] = []
+
+    async def _request_block(block_label: str, block_payload: dict) -> str:
+        try:
+            return await request_vlm_block(client, block_sem, config, block_payload, block_label, logger)
+        except PermissionError:
+            raise
+        except Exception as exc:
+            logger.error(f"处理区块 [{block_label}] 失败: {exc}")
+            raise
+
+    had_errors = False
+    try:
+        async with asyncio.TaskGroup() as page_tg:
+            for item in prepared.items:
+                if item[0] == "static":
+                    ordered_entries.append(("static", item[1], None))
+                else:
+                    _, label, payload = item
+                    task = page_tg.create_task(_request_block(label, payload))
+                    ordered_entries.append(("vlm", label, task))
+    except* PermissionError as eg:
+        raise eg.exceptions[0]
+    except* Exception:
+        had_errors = True
+
+    if had_errors:
+        logger.error(f"[{prepared.stem}] 存在失败区块，跳过写入 {output_file} 以便后续重试")
+        return False, prepared.prep_elapsed + (time.perf_counter() - vlm_start)
+
+    markdown_chunks: list[str] = []
+    for kind, value, task in ordered_entries:
+        if kind == "static":
+            markdown_chunks.append(value)
+            continue
+        assert task is not None
+        formatted = format_block(value, task.result())
+        if formatted:
+            markdown_chunks.append(formatted)
+
+    output_file.write_text("\n\n".join(markdown_chunks), encoding="utf-8")
+    return True, prepared.prep_elapsed + (time.perf_counter() - vlm_start)
+
+
+def _merge_markdown_pages(out_dir: Path, base_stem: str, page_stems: list[str], logger: logging.Logger) -> None:
+    """将多页结果按顺序合并为 `<stem>_full.md`"""
+    if len(page_stems) <= 1:
+        return
+    combined_content = [
+        (out_dir / f"{stem}.md").read_text(encoding="utf-8")
+        for stem in page_stems
+        if (out_dir / f"{stem}.md").exists()
+    ]
+    if combined_content:
+        combined_md_path = out_dir / f"{base_stem}_full.md"
+        combined_md_path.write_text("\n\n---\n\n".join(combined_content), encoding="utf-8")
+        logger.info(f"多页 Markdown 已合并至: {combined_md_path}")
 
 
 async def process_document_async(
@@ -477,82 +520,28 @@ async def process_document_async(
                 # 若被外部取消或抛出未捕获异常，TaskGroup 会自动取消 _consume。
                 await queue.put(None)
 
-            async def _run_page(prepared: PreparedPage) -> None:
+            async def _run_page_guarded(prepared: PreparedPage) -> None:
                 nonlocal completed_count
-                vlm_start = time.perf_counter()
-                output_file = out_dir / f"{prepared.stem}.md"
-
-                if prepared.is_empty:
-                    logger.warning(f"[{prepared.stem}] 未检测到任何版面元素")
-                    output_file.write_text("", encoding="utf-8")
+                try:
+                    ok, page_elapsed = await _execute_page(
+                        prepared, out_dir, active_client, block_sem, config, logger
+                    )
+                    if not ok:
+                        failed_pages.append(prepared.stem)
+                        return
                     completed_count += 1
                     total_elapsed = time.perf_counter() - start
-                    logger.info(
-                        f"[{prepared.stem}] 完成, 耗时: {prepared.prep_elapsed:.2f}s, {output_file}"
+                    avg_speed = total_elapsed / completed_count
+                    progress_str = (
+                        f" ({prepared.page_idx}/{prepared.total_pages})"
+                        if prepared.total_pages
+                        else f" ({prepared.page_idx})"
                     )
-                    return
-
-                ordered_entries: list[tuple[str, str, asyncio.Task[str] | None]] = []
-
-                async def _request_block(block_label: str, block_payload: dict) -> str:
-                    try:
-                        return await request_vlm_block(
-                            active_client, block_sem, config, block_payload, block_label, logger
-                        )
-                    except PermissionError:
-                        raise
-                    except Exception as exc:
-                        logger.error(f"处理区块 [{block_label}] 失败: {exc}")
-                        raise
-
-                had_errors = False
-                try:
-                    async with asyncio.TaskGroup() as page_tg:
-                        for item in prepared.items:
-                            if item[0] == "chart":
-                                ordered_entries.append(("chart", item[1], None))
-                            else:
-                                _, label, payload = item
-                                task = page_tg.create_task(_request_block(label, payload))
-                                ordered_entries.append(("vlm", label, task))
-                except* PermissionError as eg:
-                    raise eg.exceptions[0]
-                except* Exception:
-                    had_errors = True
-
-                if had_errors:
-                    logger.error(f"[{prepared.stem}] 存在失败区块，跳过写入 {output_file} 以便后续重试")
-                    failed_pages.append(prepared.stem)
-                    return
-
-                markdown_chunks: list[str] = []
-                for kind, value, task in ordered_entries:
-                    if kind == "chart":
-                        markdown_chunks.append(value)
-                        continue
-                    assert task is not None
-                    formatted = format_block(value, task.result())
-                    if formatted:
-                        markdown_chunks.append(formatted)
-
-                output_file.write_text("\n\n".join(markdown_chunks), encoding="utf-8")
-                completed_count += 1
-                page_elapsed = prepared.prep_elapsed + (time.perf_counter() - vlm_start)
-                total_elapsed = time.perf_counter() - start
-                avg_speed = total_elapsed / completed_count
-                progress_str = (
-                    f" ({prepared.page_idx}/{prepared.total_pages})"
-                    if prepared.total_pages
-                    else f" ({prepared.page_idx})"
-                )
-                logger.info(
-                    f"{progress_str}, 耗时: {page_elapsed:.2f}s, "
-                    f"累计耗时: {total_elapsed:.2f}s, 累计平均速度: {avg_speed:.2f} s/page, {output_file}"
-                )
-
-            async def _run_page_guarded(prepared: PreparedPage) -> None:
-                try:
-                    await _run_page(prepared)
+                    logger.info(
+                        f"{progress_str}, 耗时: {page_elapsed:.2f}s, "
+                        f"累计耗时: {total_elapsed:.2f}s, 累计平均速度: {avg_speed:.2f} s/page, "
+                        f"{out_dir / f'{prepared.stem}.md'}"
+                    )
                 finally:
                     page_sem.release()
 
@@ -571,17 +560,7 @@ async def process_document_async(
             except* PermissionError as eg:
                 raise eg.exceptions[0]
 
-        if len(page_stems) > 1:
-            combined_md_path = out_dir / f"{base_stem}_full.md"
-            combined_content = []
-            for stem in page_stems:
-                page_md = out_dir / f"{stem}.md"
-                if page_md.exists():
-                    combined_content.append(page_md.read_text(encoding="utf-8"))
-
-            if combined_content:
-                combined_md_path.write_text("\n\n---\n\n".join(combined_content), encoding="utf-8")
-                logger.info(f"多页 Markdown 已合并至: {combined_md_path}")
+        _merge_markdown_pages(out_dir, base_stem, page_stems, logger)
 
         if failed_pages:
             logger.warning(f"以下页面处理失败: {', '.join(failed_pages)}")

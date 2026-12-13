@@ -3,11 +3,11 @@ import os
 import sys
 
 from ocr2md import Config, process_document
-from ocr2md.pipeline import DEFAULT_MODEL_NAME, DEFAULT_SERVER_URL
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     """构建命令行参数解析器"""
+    defaults = Config()
     parser = argparse.ArgumentParser(description="OCR2MD: Lightweight document processing pipeline")
     parser.add_argument(
         "input",
@@ -19,14 +19,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--server-url",
         type=str,
-        default=os.environ.get("OCR2MD_SERVER_URL", DEFAULT_SERVER_URL),
-        help=f"VLM server url (env: OCR2MD_SERVER_URL, default: {DEFAULT_SERVER_URL})",
+        default=os.environ.get("OCR2MD_SERVER_URL", defaults.server_url),
+        help=f"VLM server url (env: OCR2MD_SERVER_URL, default: {defaults.server_url})",
     )
     parser.add_argument(
         "--model-name",
         type=str,
-        default=os.environ.get("OCR2MD_MODEL_NAME", DEFAULT_MODEL_NAME),
-        help=f"VLM model name (env: OCR2MD_MODEL_NAME, default: {DEFAULT_MODEL_NAME})",
+        default=os.environ.get("OCR2MD_MODEL_NAME", defaults.model_name),
+        help=f"VLM model name (env: OCR2MD_MODEL_NAME, default: {defaults.model_name})",
     )
     parser.add_argument(
         "--api-key",
@@ -44,26 +44,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--dpi",
         type=int,
-        default=150,
-        help="PDF rendering DPI (default: 150)",
+        default=defaults.dpi,
+        help=f"PDF rendering DPI (default: {defaults.dpi})",
     )
     parser.add_argument(
         "--max-page-side",
         type=int,
-        default=2400,
-        help="Maximum long edge in pixels for rendered PDF pages (default: 2400)",
+        default=defaults.max_page_side,
+        help=f"Maximum long edge in pixels for rendered PDF pages (default: {defaults.max_page_side})",
     )
     parser.add_argument(
         "--max-crop-side",
         type=int,
-        default=1600,
-        help="Maximum long edge in pixels for cropped blocks sent to VLM (default: 1600)",
+        default=defaults.max_crop_side,
+        help=f"Maximum long edge in pixels for cropped blocks sent to VLM (default: {defaults.max_crop_side})",
     )
     parser.add_argument(
         "--max-concurrency",
         type=int,
-        default=8,
-        help="Maximum concurrent VLM requests across active pages (default: 8)",
+        default=defaults.max_concurrency,
+        help=f"Maximum concurrent VLM requests across active pages (default: {defaults.max_concurrency})",
     )
     parser.add_argument(
         "--rectify",

@@ -45,11 +45,6 @@ class TestOTSLAndFormatting(unittest.TestCase):
             "| Name | Score |\n| --- | --- |\n| Alice | 98 \\| A |",
         )
 
-        merged = (
-            "<fcel>Header<lcel><fcel>Other<nl>"
-            "<fcel>Left<fcel>Mid<ucel><nl>"
-            "<ucel><xcel><fcel>Bottom<nl>"
-        )
         # Verify merged 2x2 / colspan / rowspan cases
         merged2 = (
             "<fcel>Title<lcel><fcel>Side<nl>"

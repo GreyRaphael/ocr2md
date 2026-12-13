@@ -1,7 +1,7 @@
 [project]
 name = "ocr2md"
 version = "0.1.0"
-description = "Lightweight OCR: PP-DocLayoutV3 + llama-cpp-server PaddleOCR"
+description = "Lightweight OCR: PP-DocLayoutV4 + PaddleOCR-VL-1.8"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
