@@ -1,8 +1,10 @@
 import asyncio
 from contextlib import nullcontext
 from dataclasses import dataclass
+import html
 import logging
 from pathlib import Path
+import re
 import time
 
 import httpx2
@@ -10,11 +12,11 @@ from PIL import Image
 import pymupdf
 
 from .imaging import encode_crop_jpeg_b64, load_image, render_pdf_page, save_crop_png
-from .layout import LayoutDetector, get_detector
+from .layout import LayoutDetector, PageGeometry, get_detector
 
 
 DEFAULT_SERVER_URL = "http://172.31.80.1:8080/v1"
-DEFAULT_MODEL_NAME = "PaddleOCR-Q4_K_M"
+DEFAULT_MODEL_NAME = "PaddleOCR-VL-1.8"
 DEFAULT_IGNORE_LABELS = frozenset({
     "number",
     "header",
@@ -25,17 +27,27 @@ DEFAULT_IGNORE_LABELS = frozenset({
 })
 IMAGE_LABELS = frozenset({"chart", "image"})
 RETRYABLE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504})
+OTSL_TOKEN_RE = re.compile(r"<(fcel|ecel|lcel|ucel|xcel)>")
+OTSL_MARKERS = ("<fcel>", "<ecel>", "<lcel>", "<ucel>", "<xcel>", "<nl>")
 
+# 与 PaddleOCR-VL-1.8 训练一致的原生任务指令前缀
 PROMPT_MAPPING = {
     "text": "OCR:",
     "content": "OCR:",
     "doc_title": "OCR:",
     "paragraph_title": "OCR:",
-    "table": "Convert this table into a Markdown table:",
+    "abstract": "OCR:",
+    "footnote": "OCR:",
+    "vision_footnote": "OCR:",
+    "figure_title": "OCR:",
+    "reference_content": "OCR:",
+    "vertical_text": "OCR:",
+    "algorithm": "OCR:",
+    "table": "Table Recognition:",
     "display_formula": "Formula Recognition:",
     "inline_formula": "Formula Recognition:",
+    "chart": "Chart Recognition:",
     "seal": "Seal Recognition:",
-    "algorithm": "Convert this algorithm into a Markdown code block, strictly preserving indentation:",
 }
 
 
@@ -53,6 +65,8 @@ class Config:
     prefetch_pages: int = 2
     timeout: float = 120.0
     max_retries: int = 2
+    rectify: bool = False
+    parse_charts: bool = False
     ignore_labels: frozenset[str] = DEFAULT_IGNORE_LABELS
 
     def __post_init__(self) -> None:
@@ -104,11 +118,79 @@ def build_vlm_payload(model_name: str, label: str, b64_image: str) -> dict:
     }
 
 
+def otsl_to_markdown(text: str) -> str:
+    """将 PaddleOCR-VL-1.8 输出的 OTSL 表格标记转换为 Markdown 表格或含合并单元格的 HTML 表格"""
+    stripped = text.strip()
+    if not any(tok in stripped for tok in OTSL_MARKERS):
+        return stripped
+
+    grid: list[list[tuple[str, str]]] = []
+    for raw_row in stripped.split("<nl>"):
+        if not raw_row.strip():
+            continue
+        matches = list(OTSL_TOKEN_RE.finditer(raw_row))
+        if not matches:
+            continue
+        row_cells: list[tuple[str, str]] = []
+        for idx, match in enumerate(matches):
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(raw_row)
+            tag = f"<{match.group(1)}>"
+            val = raw_row[match.end():end].strip()
+            row_cells.append((tag, val))
+        grid.append(row_cells)
+
+    if not grid:
+        return stripped
+
+    max_cols = max(len(r) for r in grid)
+    for row in grid:
+        while len(row) < max_cols:
+            row.append(("<ecel>", ""))
+
+    has_merges = any(tag in {"<lcel>", "<ucel>", "<xcel>"} for row in grid for tag, _ in row)
+    if not has_merges:
+        md_rows = []
+        for row in grid:
+            escaped = [val.replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>") for _, val in row]
+            md_rows.append("| " + " | ".join(escaped) + " |")
+        sep = "| " + " | ".join("---" for _ in range(max_cols)) + " |"
+        return "\n".join([md_rows[0], sep, *md_rows[1:]])
+
+    num_rows = len(grid)
+    html_rows = ["<table>"]
+    for r in range(num_rows):
+        cells_html = []
+        for c in range(max_cols):
+            tag, val = grid[r][c]
+            if tag in {"<lcel>", "<ucel>", "<xcel>"}:
+                continue
+            colspan = 1
+            while c + colspan < max_cols and grid[r][c + colspan][0] == "<lcel>":
+                colspan += 1
+            rowspan = 1
+            while r + rowspan < num_rows and grid[r + rowspan][c][0] == "<ucel>":
+                rowspan += 1
+            attrs = ""
+            if colspan > 1:
+                attrs += f' colspan="{colspan}"'
+            if rowspan > 1:
+                attrs += f' rowspan="{rowspan}"'
+            cell_content = html.escape(val).replace("\r\n", "<br>").replace("\n", "<br>")
+            cells_html.append(f"<td{attrs}>{cell_content}</td>")
+        html_rows.append("  <tr>" + "".join(cells_html) + "</tr>")
+    html_rows.append("</table>")
+    return "\n".join(html_rows)
+
+
 def format_block(label: str, content: str) -> str:
     """按版面元素类型格式化 Markdown 块"""
     text = content.strip()
     if not text:
         return ""
+    if label == "table":
+        return otsl_to_markdown(text)
+    if label == "algorithm":
+        return text if text.startswith("```") else f"```\n{text}\n```"
     if label == "doc_title":
         return text if text.startswith("#") else f"# {text}"
     if label == "paragraph_title":
@@ -128,10 +210,14 @@ def prepare_page(
     config: Config,
     logger: logging.Logger,
 ) -> PreparedPage:
-    """在 CPU 执行单页版面分析、插图保存与 VLM 区块编码"""
+    """在 CPU 执行单页版面分析、可选纠偏与插图保存/VLM 区块编码"""
     t0 = time.perf_counter()
     detected = detector.detect(img)
-    blocks = detected if isinstance(detected, list) else detected.blocks
+    if isinstance(detected, list):
+        blocks, geometry = detected, PageGeometry()
+    else:
+        blocks, geometry = detected.blocks, detected.geometry
+
     if not blocks:
         return PreparedPage(
             stem=stem,
@@ -148,18 +234,33 @@ def prepare_page(
         if block.label in config.ignore_labels:
             continue
 
-        if block.label in IMAGE_LABELS:
+        save_as_image = block.label == "image" or (block.label == "chart" and not config.parse_charts)
+        if save_as_image:
             chart_counter += 1
             img_name = f"{stem}_{block.label}_{chart_counter}.png"
             img_save_path = imgs_dir / img_name
-            if not save_crop_png(img, block.bbox, img_save_path):
+            if not save_crop_png(
+                img,
+                block.bbox,
+                img_save_path,
+                quad=block.quad,
+                geometry=geometry,
+                rectify=config.rectify,
+            ):
                 logger.warning(f"[{stem}] 插图 [{block.label}] 裁剪区域无效，已跳过")
                 continue
             items.append(("chart", f"![{block.label}](imgs/{img_name})"))
             logger.info(f"提取插图到: {img_save_path}")
             continue
 
-        b64_img = encode_crop_jpeg_b64(img, block.bbox, max_crop_side=config.max_crop_side)
+        b64_img = encode_crop_jpeg_b64(
+            img,
+            block.bbox,
+            max_crop_side=config.max_crop_side,
+            quad=block.quad,
+            geometry=geometry,
+            rectify=config.rectify,
+        )
         if b64_img is None:
             logger.warning(f"[{stem}] 区块 [{block.label}] 裁剪区域无效，已跳过")
             continue

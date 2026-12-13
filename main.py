@@ -65,6 +65,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=8,
         help="Maximum concurrent VLM requests across active pages (default: 8)",
     )
+    parser.add_argument(
+        "--rectify",
+        action="store_true",
+        help="Enable PP-DocLayoutV4 geometric rectification for rotated or skewed pages",
+    )
+    parser.add_argument(
+        "--parse-charts",
+        action="store_true",
+        help="Parse charts into structured tables via PaddleOCR-VL-1.8 Chart Recognition",
+    )
     return parser
 
 
@@ -80,6 +90,8 @@ def main(argv: list[str] | None = None) -> int:
             max_page_side=args.max_page_side,
             max_crop_side=args.max_crop_side,
             max_concurrency=args.max_concurrency,
+            rectify=args.rectify,
+            parse_charts=args.parse_charts,
         )
         return 0 if process_document(args.input, config=config, output_dir=args.output) else 1
     except Exception as exc:

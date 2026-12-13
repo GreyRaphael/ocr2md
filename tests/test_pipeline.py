@@ -1,4 +1,6 @@
 import asyncio
+import base64
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
@@ -9,8 +11,8 @@ from unittest.mock import MagicMock, patch
 import httpx2
 from PIL import Image
 
-from ocr2md.layout import LayoutBlock
-from ocr2md.pipeline import Config, process_document_async
+from ocr2md.layout import LayoutBlock, LayoutResult, PageGeometry
+from ocr2md.pipeline import Config, format_block, otsl_to_markdown, process_document_async
 
 
 def _make_pdf_doc(num_pages: int):
@@ -31,6 +33,51 @@ def _make_pdf_doc(num_pages: int):
     return doc, pages
 
 
+def _layout(blocks: list[LayoutBlock], geometry: PageGeometry | None = None) -> LayoutResult:
+    return LayoutResult(blocks=blocks, geometry=geometry or PageGeometry())
+
+
+class TestOTSLAndFormatting(unittest.TestCase):
+    def test_otsl_simple_merged_and_passthrough(self):
+        simple = "<fcel>Name<fcel>Score<nl><fcel>Alice<fcel>98 | A<nl>"
+        self.assertEqual(
+            otsl_to_markdown(simple),
+            "| Name | Score |\n| --- | --- |\n| Alice | 98 \\| A |",
+        )
+
+        merged = (
+            "<fcel>Header<lcel><fcel>Other<nl>"
+            "<fcel>Left<fcel>Mid<ucel><nl>"
+            "<ucel><xcel><fcel>Bottom<nl>"
+        )
+        # Verify merged 2x2 / colspan / rowspan cases
+        merged2 = (
+            "<fcel>Title<lcel><fcel>Side<nl>"
+            "<fcel>Group<fcel>A<ucel><nl>"
+            "<ucel><fcel>B<fcel>C<nl>"
+        )
+        html_out = otsl_to_markdown(merged2)
+        self.assertIn('<td colspan="2">Title</td>', html_out)
+        self.assertIn('<td rowspan="2">Group</td>', html_out)
+        self.assertIn("<table>", html_out)
+
+        # Cross-cell <xcel> 2x2 merge
+        merged_xcel = (
+            "<fcel>Big<lcel><fcel>R1<nl>"
+            "<ucel><xcel><fcel>R2<nl>"
+            "<fcel>X<fcel>Y<fcel>Z<nl>"
+        )
+        html_xcel = otsl_to_markdown(merged_xcel)
+        self.assertIn('<td colspan="2" rowspan="2">Big</td>', html_xcel)
+        self.assertNotIn("<xcel>", html_xcel)
+
+        # Passthrough for already-formatted Markdown or HTML
+        md_tbl = "| A | B |\n| --- | --- |\n| 1 | 2 |"
+        self.assertEqual(otsl_to_markdown(md_tbl), md_tbl)
+        self.assertEqual(format_block("algorithm", "for i in range(3):\n    pass"), "```\nfor i in range(3):\n    pass\n```")
+        self.assertEqual(format_block("algorithm", "```python\nx=1\n```"), "```python\nx=1\n```")
+
+
 class TestPipeline(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -44,48 +91,86 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.tmpdir.cleanup()
 
-    async def test_single_image_happy_path(self):
+    async def test_single_image_native_prompts_otsl_and_chart_png(self):
         detector = MagicMock()
-        detector.detect.return_value = [
+        detector.detect.return_value = _layout([
             LayoutBlock("header", 0.9, (0, 0, 50, 15)),
-            LayoutBlock("doc_title", 0.95, (0, 15, 50, 35)),
-            LayoutBlock("paragraph_title", 0.92, (0, 35, 50, 55)),
-            LayoutBlock("chart", 0.91, (0, 55, 50, 80)),
-            LayoutBlock("footnote", 0.90, (0, 80, 50, 95)),
-        ]
+            LayoutBlock("doc_title", 0.95, (0, 15, 50, 30)),
+            LayoutBlock("paragraph_title", 0.92, (0, 30, 50, 45)),
+            LayoutBlock("table", 0.98, (0, 45, 50, 65)),
+            LayoutBlock("algorithm", 0.93, (0, 65, 50, 75)),
+            LayoutBlock("chart", 0.91, (0, 75, 50, 88)),
+            LayoutBlock("footnote", 0.90, (0, 88, 50, 98)),
+        ])
 
         prompts = []
+        responses = [
+            "Title",
+            "Section",
+            "<fcel>Col1<fcel>Col2<nl><fcel>1<fcel>2<nl>",
+            "x = 1",
+            "Ref 1",
+        ]
 
         async def handler(request: httpx2.Request) -> httpx2.Response:
             body = json.loads(request.content)
             prompts.append(body["messages"][0]["content"][0]["text"])
             self.assertNotIn("top_k", body)
-            return httpx2.Response(200, json={"choices": [{"message": {"content": f"R{len(prompts)}"}}]})
+            return httpx2.Response(200, json={"choices": [{"message": {"content": responses[len(prompts) - 1]}}]})
 
         cfg = Config(server_url="http://mock.local/v1///")
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
             ok = await process_document_async(self.img_path, cfg, output_dir=self.out_dir, detector=detector, client=client)
 
         self.assertTrue(ok)
+        self.assertEqual(prompts, ["OCR:", "OCR:", "Table Recognition:", "OCR:", "OCR:"])
         self.assertTrue((self.out_dir / "imgs" / "sample_chart_1.png").exists())
         self.assertEqual(
             (self.out_dir / "sample.md").read_text(encoding="utf-8"),
-            "# R1\n\n## R2\n\n![chart](imgs/sample_chart_1.png)\n\n> [脚注]: R3",
+            "# Title\n\n## Section\n\n| Col1 | Col2 |\n| --- | --- |\n| 1 | 2 |\n\n```\nx = 1\n```\n\n![chart](imgs/sample_chart_1.png)\n\n> [脚注]: Ref 1",
         )
+
+    async def test_parse_charts_and_rectify_flags(self):
+        detector = MagicMock()
+        detector.detect.return_value = _layout(
+            [
+                LayoutBlock("chart", 0.95, (0, 0, 30, 80)),
+                LayoutBlock("image", 0.92, (40, 0, 80, 50)),
+            ],
+            geometry=PageGeometry(roll=90.0, confidence=0.99),
+        )
+
+        captured_prompts = []
+        captured_sizes = []
+
+        async def handler(request: httpx2.Request) -> httpx2.Response:
+            body = json.loads(request.content)
+            captured_prompts.append(body["messages"][0]["content"][0]["text"])
+            b64_url = body["messages"][0]["content"][1]["image_url"]["url"]
+            raw_bytes = base64.b64decode(b64_url.split(",", 1)[1])
+            with Image.open(BytesIO(raw_bytes)) as sent_img:
+                captured_sizes.append(sent_img.size)
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "| X | Y |\n| --- | --- |\n| 1 | 2 |"}}]})
+
+        cfg = Config(rectify=True, parse_charts=True)
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
+            ok = await process_document_async(self.img_path, cfg, output_dir=self.out_dir, detector=detector, client=client)
+
+        self.assertTrue(ok)
+        self.assertEqual(captured_prompts, ["Chart Recognition:"])
+        # 原裁切框 30x80 经 90° 纠偏后应旋转为 80x30
+        self.assertEqual(captured_sizes, [(80, 30)])
+        img_saved = self.out_dir / "imgs" / "sample_image_1.png"
+        self.assertTrue(img_saved.exists())
+        with Image.open(img_saved) as saved_pic:
+            # 原 40x50 经 90° 纠偏后应为 50x40
+            self.assertEqual(saved_pic.size, (50, 40))
 
     async def test_cross_page_overlap_concurrency(self):
         """证明 Page 2 的请求可以在 Page 1 慢请求尚未完成时并发发出并解除 Page 1 阻塞"""
         doc, _ = _make_pdf_doc(2)
-        call_counter = 0
-
-        def detect_side_effect(_img):
-            nonlocal call_counter
-            call_counter += 1
-            tag = f"p{call_counter}"
-            return [LayoutBlock("text", 0.9, (0, 0, 40, 40))]
-
         detector = MagicMock()
-        detector.detect.side_effect = detect_side_effect
+        detector.detect.side_effect = lambda _img: _layout([LayoutBlock("text", 0.9, (0, 0, 40, 40))])
 
         p2_arrived = asyncio.Event()
         order = []
@@ -115,10 +200,10 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
 
     async def test_partial_failure_401_and_retries(self):
         detector = MagicMock()
-        detector.detect.return_value = [
+        detector.detect.return_value = _layout([
             LayoutBlock("text", 0.9, (0, 0, 40, 40)),
             LayoutBlock("text", 0.9, (0, 50, 40, 90)),
-        ]
+        ])
 
         # 1. Partial failure does not write sample.md
         calls = 0
@@ -138,7 +223,7 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
 
         # 2. 401 raises PermissionError immediately without retrying
         detector_single = MagicMock()
-        detector_single.detect.return_value = [LayoutBlock("text", 0.9, (0, 0, 40, 40))]
+        detector_single.detect.return_value = _layout([LayoutBlock("text", 0.9, (0, 0, 40, 40))])
         auth_calls = 0
 
         async def unauth(request: httpx2.Request) -> httpx2.Response:
@@ -171,22 +256,20 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((self.out_dir / "sample.md").read_text(encoding="utf-8"), "Recovered")
 
     async def test_empty_layout_and_pdf_resume_with_page_error(self):
-        # Empty layout writes empty md
         detector_empty = MagicMock()
-        detector_empty.detect.return_value = []
+        detector_empty.detect.return_value = _layout([])
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(lambda r: httpx2.Response(200))) as client:
             ok_empty = await process_document_async(self.img_path, Config(), output_dir=self.out_dir, detector=detector_empty, client=client)
         self.assertTrue(ok_empty)
         self.assertEqual((self.out_dir / "sample.md").read_text(encoding="utf-8"), "")
 
-        # PDF resume skips page1, page2 fails, page3 succeeds and merges
         pdf_out = self.root / "pdf_out"
         pdf_out.mkdir()
         (pdf_out / "page1.md").write_text("Cached 1", encoding="utf-8")
 
         doc, pages = _make_pdf_doc(3)
         detector_pdf = MagicMock()
-        detector_pdf.detect.return_value = [LayoutBlock("text", 0.9, (0, 0, 40, 40))]
+        detector_pdf.detect.return_value = _layout([LayoutBlock("text", 0.9, (0, 0, 40, 40))])
         seq = 0
 
         async def pdf_handler(request: httpx2.Request) -> httpx2.Response:

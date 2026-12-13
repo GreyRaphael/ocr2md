@@ -10,6 +10,12 @@ import main as cli_main
 
 class TestCLI(unittest.TestCase):
     def test_arg_parser_defaults_and_env_overrides(self):
+        with patch.dict(os.environ, {}, clear=True):
+            default_args = cli_main.build_arg_parser().parse_args([])
+            self.assertEqual(default_args.model_name, "PaddleOCR-VL-1.8")
+            self.assertFalse(default_args.rectify)
+            self.assertFalse(default_args.parse_charts)
+
         with patch.dict(
             os.environ,
             {
@@ -40,12 +46,24 @@ class TestCLI(unittest.TestCase):
 
         with patch("main.process_document", return_value=True) as mock_run:
             self.assertEqual(
-                cli_main.main(["sample.png", "-o", "out_dir", "--max-page-side", "1800", "--max-crop-side", "1200"]),
+                cli_main.main([
+                    "sample.png",
+                    "-o",
+                    "out_dir",
+                    "--max-page-side",
+                    "1800",
+                    "--max-crop-side",
+                    "1200",
+                    "--rectify",
+                    "--parse-charts",
+                ]),
                 0,
             )
             cfg = mock_run.call_args.kwargs["config"]
             self.assertEqual(cfg.max_page_side, 1800)
             self.assertEqual(cfg.max_crop_side, 1200)
+            self.assertTrue(cfg.rectify)
+            self.assertTrue(cfg.parse_charts)
             self.assertEqual(mock_run.call_args.kwargs["output_dir"], "out_dir")
 
 
