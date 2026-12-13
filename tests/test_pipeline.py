@@ -295,6 +295,101 @@ class TestPipeline(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((pdf_out / "page2.md").exists())
         self.assertEqual((pdf_out / "doc_full.md").read_text(encoding="utf-8"), "Cached 1\n\n---\n\nPage 3")
 
+    async def test_multipage_pdf_full_queue_no_deadlock(self):
+        """回归测试：PDF 页数超过活跃页+队列容量（如 6 页, prefetch_pages=2）且队列被填满时不应死锁"""
+        doc, _ = _make_pdf_doc(6)
+        detector = MagicMock()
+        detector.detect.side_effect = lambda _img: _layout([LayoutBlock("text", 0.9, (0, 0, 40, 40))])
+
+        counter = 0
+
+        async def slow_handler(request: httpx2.Request) -> httpx2.Response:
+            nonlocal counter
+            counter += 1
+            idx = counter
+            await asyncio.sleep(0.05)
+            return httpx2.Response(200, json={"choices": [{"message": {"content": f"Page {idx}"}}]})
+
+        cfg = Config(max_concurrency=4, prefetch_pages=2)
+        with patch("ocr2md.pipeline.pymupdf.open", return_value=doc):
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(slow_handler)) as client:
+                ok = await asyncio.wait_for(
+                    process_document_async(self.pdf_path, cfg, output_dir=self.out_dir, detector=detector, client=client),
+                    timeout=3.0,
+                )
+
+        self.assertTrue(ok)
+        self.assertEqual(counter, 6)
+        for i in range(1, 7):
+            self.assertTrue((self.out_dir / f"page{i}.md").exists())
+
+    async def test_401_and_page_failure_cancel_in_flight_vlm_tasks_cleanly(self):
+        """回归测试：401 跨页中止与单页区块失败均应取消在途 VLM 任务，不留孤儿任务"""
+        # 1. 跨页 401：Page 2 挂起请求应被干净取消
+        doc, _ = _make_pdf_doc(2)
+        detector = MagicMock()
+        detector.detect.side_effect = lambda _img: _layout([LayoutBlock("text", 0.9, (0, 0, 40, 40))])
+
+        p2_started = asyncio.Event()
+        p2_cancelled = False
+        req_seq = 0
+
+        async def cross_page_401_handler(request: httpx2.Request) -> httpx2.Response:
+            nonlocal req_seq, p2_cancelled
+            req_seq += 1
+            if req_seq == 1:
+                await asyncio.wait_for(p2_started.wait(), timeout=2.0)
+                return httpx2.Response(401, text="Unauthorized")
+            p2_started.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                p2_cancelled = True
+                raise
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "never"}}]})
+
+        cfg = Config(max_concurrency=4, prefetch_pages=2, max_retries=0)
+        with patch("ocr2md.pipeline.pymupdf.open", return_value=doc):
+            async with httpx2.AsyncClient(transport=httpx2.MockTransport(cross_page_401_handler)) as client:
+                with self.assertRaises(PermissionError):
+                    await asyncio.wait_for(
+                        process_document_async(self.pdf_path, cfg, output_dir=self.out_dir, detector=detector, client=client),
+                        timeout=2.0,
+                    )
+        self.assertTrue(p2_cancelled)
+
+        # 2. 单页部分区块失败：同页其余挂起区块应快速取消，避免浪费算力
+        detector_two = MagicMock()
+        detector_two.detect.return_value = _layout([
+            LayoutBlock("text", 0.9, (0, 0, 40, 40)),
+            LayoutBlock("text", 0.9, (0, 50, 40, 90)),
+        ])
+        b2_started = asyncio.Event()
+        b2_cancelled = False
+        blk_seq = 0
+
+        async def fail_fast_handler(request: httpx2.Request) -> httpx2.Response:
+            nonlocal blk_seq, b2_cancelled
+            blk_seq += 1
+            if blk_seq == 1:
+                await asyncio.wait_for(b2_started.wait(), timeout=2.0)
+                return httpx2.Response(400, text="Bad Request")
+            b2_started.set()
+            try:
+                await asyncio.sleep(10.0)
+            except asyncio.CancelledError:
+                b2_cancelled = True
+                raise
+            return httpx2.Response(200, json={"choices": [{"message": {"content": "never"}}]})
+
+        async with httpx2.AsyncClient(transport=httpx2.MockTransport(fail_fast_handler)) as client:
+            ok = await asyncio.wait_for(
+                process_document_async(self.img_path, cfg, output_dir=self.out_dir, detector=detector_two, client=client),
+                timeout=2.0,
+            )
+        self.assertFalse(ok)
+        self.assertTrue(b2_cancelled)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -400,84 +400,82 @@ async def process_document_async(
         queue: asyncio.Queue[PreparedPage | None] = asyncio.Queue(maxsize=config.prefetch_pages)
 
         async with client_cm as active_client:
-            async def _produce() -> None:
-                try:
-                    if path_obj.suffix.lower() == ".pdf":
-                        logger.info("正在逐页加载并处理 PDF...")
-                        try:
-                            doc_cm = pymupdf.open(path_obj)
-                        except Exception as exc:
-                            logger.error(f"打开 PDF 失败: {exc}")
-                            failed_pages.append(base_stem)
-                            return
-
-                        with doc_cm as doc:
-                            total_pages = len(doc)
-                            pad_len = max(1, len(str(total_pages)))
-                            for i in range(total_pages):
-                                stem = f"page{(i + 1):0{pad_len}d}"
-                                page_stems.append(stem)
-
-                                expected_md = out_dir / f"{stem}.md"
-                                if expected_md.exists():
-                                    logger.info(f"[{stem}] 已存在，跳过处理 (断点续传)")
-                                    continue
-
-                                try:
-                                    def _prep_pdf_page(page_index: int = i, page_stem: str = stem) -> PreparedPage:
-                                        img = render_pdf_page(
-                                            doc[page_index],
-                                            dpi=config.dpi,
-                                            max_side=config.max_page_side,
-                                        )
-                                        return prepare_page(
-                                            img,
-                                            stem=page_stem,
-                                            page_idx=page_index + 1,
-                                            total_pages=total_pages,
-                                            imgs_dir=imgs_dir,
-                                            detector=active_detector,
-                                            config=config,
-                                            logger=logger,
-                                        )
-
-                                    prepared = await asyncio.to_thread(_prep_pdf_page)
-                                except Exception as exc:
-                                    logger.error(f"[{stem}] 渲染或版面分析失败: {exc}")
-                                    failed_pages.append(stem)
-                                    continue
-
-                                await queue.put(prepared)
-                    else:
-                        page_stems.append(base_stem)
-                        try:
-                            def _prep_img() -> PreparedPage:
-                                img = load_image(path_obj)
-                                return prepare_page(
-                                    img,
-                                    stem=base_stem,
-                                    page_idx=1,
-                                    total_pages=None,
-                                    imgs_dir=imgs_dir,
-                                    detector=active_detector,
-                                    config=config,
-                                    logger=logger,
-                                )
-
-                            prepared = await asyncio.to_thread(_prep_img)
-                        except Exception as exc:
-                            logger.error(f"读取或分析图片失败 ({path_obj}): {exc}")
-                            failed_pages.append(base_stem)
-                            return
-
-                        await queue.put(prepared)
-                except asyncio.CancelledError:
-                    raise
-                finally:
+            async def _enqueue_pages() -> None:
+                if path_obj.suffix.lower() == ".pdf":
+                    logger.info("正在逐页加载并处理 PDF...")
                     try:
-                        queue.put_nowait(None)
-                    except asyncio.QueueFull:
-                        pass
+                        doc_cm = pymupdf.open(path_obj)
+                    except Exception as exc:
+                        logger.error(f"打开 PDF 失败: {exc}")
+                        failed_pages.append(base_stem)
+                        return
+
+                    with doc_cm as doc:
+                        total_pages = len(doc)
+                        pad_len = max(1, len(str(total_pages)))
+                        for i in range(total_pages):
+                            stem = f"page{(i + 1):0{pad_len}d}"
+                            page_stems.append(stem)
+
+                            expected_md = out_dir / f"{stem}.md"
+                            if expected_md.exists():
+                                logger.info(f"[{stem}] 已存在，跳过处理 (断点续传)")
+                                continue
+
+                            try:
+                                def _prep_pdf_page(page_index: int = i, page_stem: str = stem) -> PreparedPage:
+                                    img = render_pdf_page(
+                                        doc[page_index],
+                                        dpi=config.dpi,
+                                        max_side=config.max_page_side,
+                                    )
+                                    return prepare_page(
+                                        img,
+                                        stem=page_stem,
+                                        page_idx=page_index + 1,
+                                        total_pages=total_pages,
+                                        imgs_dir=imgs_dir,
+                                        detector=active_detector,
+                                        config=config,
+                                        logger=logger,
+                                    )
+
+                                prepared = await asyncio.to_thread(_prep_pdf_page)
+                            except Exception as exc:
+                                logger.error(f"[{stem}] 渲染或版面分析失败: {exc}")
+                                failed_pages.append(stem)
+                                continue
+
+                            await queue.put(prepared)
+                else:
+                    page_stems.append(base_stem)
+                    try:
+                        def _prep_img() -> PreparedPage:
+                            img = load_image(path_obj)
+                            return prepare_page(
+                                img,
+                                stem=base_stem,
+                                page_idx=1,
+                                total_pages=None,
+                                imgs_dir=imgs_dir,
+                                detector=active_detector,
+                                config=config,
+                                logger=logger,
+                            )
+
+                        prepared = await asyncio.to_thread(_prep_img)
+                    except Exception as exc:
+                        logger.error(f"读取或分析图片失败 ({path_obj}): {exc}")
+                        failed_pages.append(base_stem)
+                        return
+
+                    await queue.put(prepared)
+
+            async def _produce() -> None:
+                await _enqueue_pages()
+                # 正常结束或早退时阻塞投递结束哨兵，避免队列满时丢弃哨兵导致消费者永久挂起；
+                # 若被外部取消或抛出未捕获异常，TaskGroup 会自动取消 _consume。
+                await queue.put(None)
 
             async def _run_page(prepared: PreparedPage) -> None:
                 nonlocal completed_count
@@ -494,53 +492,48 @@ async def process_document_async(
                     )
                     return
 
-                vlm_tasks: list[asyncio.Task[str]] = []
                 ordered_entries: list[tuple[str, str, asyncio.Task[str] | None]] = []
 
-                for item in prepared.items:
-                    if item[0] == "chart":
-                        ordered_entries.append(("chart", item[1], None))
-                    else:
-                        _, label, payload = item
-                        task = asyncio.create_task(
-                            request_vlm_block(active_client, block_sem, config, payload, label, logger)
+                async def _request_block(block_label: str, block_payload: dict) -> str:
+                    try:
+                        return await request_vlm_block(
+                            active_client, block_sem, config, block_payload, block_label, logger
                         )
-                        vlm_tasks.append(task)
-                        ordered_entries.append(("vlm", label, task))
-
-                # 优先感知 401 PermissionError，一旦触发立即取消本页其余任务
-                pending: set[asyncio.Task[str]] = set(vlm_tasks)
-                while pending:
-                    done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_EXCEPTION)
-                    for finished in done:
-                        exc = finished.exception()
-                        if isinstance(exc, PermissionError):
-                            for rem in pending:
-                                rem.cancel()
-                            if pending:
-                                await asyncio.gather(*pending, return_exceptions=True)
-                            raise exc
+                    except PermissionError:
+                        raise
+                    except Exception as exc:
+                        logger.error(f"处理区块 [{block_label}] 失败: {exc}")
+                        raise
 
                 had_errors = False
+                try:
+                    async with asyncio.TaskGroup() as page_tg:
+                        for item in prepared.items:
+                            if item[0] == "chart":
+                                ordered_entries.append(("chart", item[1], None))
+                            else:
+                                _, label, payload = item
+                                task = page_tg.create_task(_request_block(label, payload))
+                                ordered_entries.append(("vlm", label, task))
+                except* PermissionError as eg:
+                    raise eg.exceptions[0]
+                except* Exception:
+                    had_errors = True
+
+                if had_errors:
+                    logger.error(f"[{prepared.stem}] 存在失败区块，跳过写入 {output_file} 以便后续重试")
+                    failed_pages.append(prepared.stem)
+                    return
+
                 markdown_chunks: list[str] = []
                 for kind, value, task in ordered_entries:
                     if kind == "chart":
                         markdown_chunks.append(value)
                         continue
                     assert task is not None
-                    exc = task.exception()
-                    if exc is not None:
-                        logger.error(f"处理区块 [{value}] 失败: {exc}")
-                        had_errors = True
-                        continue
                     formatted = format_block(value, task.result())
                     if formatted:
                         markdown_chunks.append(formatted)
-
-                if had_errors:
-                    logger.error(f"[{prepared.stem}] 存在失败区块，跳过写入 {output_file} 以便后续重试")
-                    failed_pages.append(prepared.stem)
-                    return
 
                 output_file.write_text("\n\n".join(markdown_chunks), encoding="utf-8")
                 completed_count += 1

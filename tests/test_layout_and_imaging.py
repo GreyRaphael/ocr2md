@@ -10,7 +10,7 @@ from PIL import Image, ImageDraw
 import pymupdf
 
 from ocr2md.imaging import crop_box, encode_crop_jpeg_b64, extract_region, load_image, render_pdf_page, save_crop_png
-from ocr2md.layout import LABELS, LayoutDetector, PageGeometry, d2ro_sort
+from ocr2md.layout import LABELS, LayoutBlock, LayoutDetector, PageGeometry, _filter_overlap_blocks, d2ro_sort
 
 
 def _make_dummy_detector(labels: tuple[str, ...] = LABELS, conf_thresh: float = 0.35) -> LayoutDetector:
@@ -165,6 +165,19 @@ class TestLayoutV4(unittest.TestCase):
         self.assertEqual(res.blocks[1].bbox, (10, 200, 200, 260))
         self.assertEqual(len(res.blocks[0].quad), 4)
         self.assertEqual(res.geometry.rectify_mode, "none")
+
+    def test_filter_overlap_keeps_larger_inline_formula_on_same_label_overlap(self):
+        blocks = [
+            LayoutBlock("inline_formula", 0.90, (10, 10, 90, 50)),   # 面积 3200
+            LayoutBlock("inline_formula", 0.85, (15, 15, 85, 45)),   # 面积 2100，完全被前者包含
+            LayoutBlock("text", 0.95, (10, 100, 200, 150)),
+            LayoutBlock("inline_formula", 0.88, (20, 110, 80, 140)), # 与 text 重叠 >0.5 -> 剔除
+        ]
+        filtered = _filter_overlap_blocks(blocks)
+        self.assertEqual([(b.label, b.bbox) for b in filtered], [
+            ("inline_formula", (10, 10, 90, 50)),
+            ("text", (10, 100, 200, 150)),
+        ])
 
 
 if __name__ == "__main__":

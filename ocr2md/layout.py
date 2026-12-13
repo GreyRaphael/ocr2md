@@ -265,12 +265,9 @@ def _filter_overlap_blocks(blocks: list[LayoutBlock]) -> list[LayoutBlock]:
                 continue
             bi, bj = candidates[i], candidates[j]
             ratio = _overlap_small_ratio(bi.bbox, bj.bbox)
-            if bi.label == "inline_formula" or bj.label == "inline_formula":
+            if (bi.label == "inline_formula") != (bj.label == "inline_formula"):
                 if ratio > 0.5:
-                    if bi.label == "inline_formula":
-                        dropped.add(i)
-                    if bj.label == "inline_formula":
-                        dropped.add(j)
+                    dropped.add(i if bi.label == "inline_formula" else j)
                 continue
             if ratio > 0.7:
                 if (bi.label == "image" or bj.label == "image") and bi.label != bj.label:
