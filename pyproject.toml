@@ -6,11 +6,8 @@ readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
     "httpx[http2]>=0.28.0",
-    "niquests>=3.21.5",
     "numpy>=2.0.0",
     "onnxruntime>=1.32.0",
-    "opencv-python>=4.9.0",
     "pillow>=10.0.0",
     "pymupdf-lite>=2.2",
-    "rapid-layout>=1.2.1",
 ]
