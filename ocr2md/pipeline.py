@@ -130,7 +130,8 @@ def prepare_page(
 ) -> PreparedPage:
     """在 CPU 执行单页版面分析、插图保存与 VLM 区块编码"""
     t0 = time.perf_counter()
-    blocks = detector.detect(img)
+    detected = detector.detect(img)
+    blocks = detected if isinstance(detected, list) else detected.blocks
     if not blocks:
         return PreparedPage(
             stem=stem,

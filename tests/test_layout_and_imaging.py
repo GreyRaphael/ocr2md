@@ -6,14 +6,14 @@ from types import SimpleNamespace
 import unittest
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 import pymupdf
 
-from ocr2md.imaging import crop_box, encode_crop_jpeg_b64, load_image, render_pdf_page, save_crop_png
-from ocr2md.layout import LayoutDetector
+from ocr2md.imaging import crop_box, encode_crop_jpeg_b64, extract_region, load_image, render_pdf_page, save_crop_png
+from ocr2md.layout import LABELS, LayoutDetector, PageGeometry, d2ro_sort
 
 
-def _make_dummy_detector(labels: list[str], conf_thresh: float = 0.35) -> LayoutDetector:
+def _make_dummy_detector(labels: tuple[str, ...] = LABELS, conf_thresh: float = 0.35) -> LayoutDetector:
     det = LayoutDetector.__new__(LayoutDetector)
     det.labels = labels
     det.conf_thresh = conf_thresh
@@ -38,8 +38,8 @@ class TestImaging(unittest.TestCase):
         self.assertIsNotNone(b64_url)
         prefix = "data:image/jpeg;base64,"
         self.assertTrue(b64_url.startswith(prefix))
-        decoded = Image.open(BytesIO(base64.b64decode(b64_url[len(prefix):])))
-        self.assertEqual(decoded.size, (800, 400))
+        with Image.open(BytesIO(base64.b64decode(b64_url[len(prefix):]))) as decoded:
+            self.assertEqual(decoded.size, (800, 400))
 
     def test_load_image_rgb_and_rgba_white_background(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -80,28 +80,91 @@ class TestImaging(unittest.TestCase):
                 real_img = render_pdf_page(doc[0], dpi=150, max_side=2400)
             self.assertEqual(max(real_img.size), 2400)
 
+    def test_extract_region_rectify_rotate90_and_perspective(self):
+        # 1. 无损 90° 旋转纠偏：构造左上角红色、右上角蓝色的横图，逆时针旋转 90° 后恢复
+        upright = Image.new("RGB", (60, 30), color=(255, 255, 255))
+        for x in range(10):
+            for y in range(10):
+                upright.putpixel((x, y), (255, 0, 0))
+                upright.putpixel((50 + x, y), (0, 0, 255))
 
-class TestLayoutPostprocess(unittest.TestCase):
-    def test_postprocess_filters_sorts_and_resolves_overlaps(self):
-        labels = ["text", "image", "inline_formula", "reference", "table"]
-        det = _make_dummy_detector(labels, conf_thresh=0.35)
+        rot90 = upright.rotate(90, expand=True)
+        geom90 = PageGeometry(roll=90.0, confidence=0.99)
+        restored = extract_region(rot90, (0, 0, 30, 60), geometry=geom90, rectify=True)
+        self.assertEqual(restored.size, (60, 30))
+        self.assertGreater(restored.getpixel((5, 5))[0], 200)
+        self.assertGreater(restored.getpixel((55, 5))[2], 200)
 
-        raw = np.array([
-            # cls_id, score, x1, y1, x2, y2, order
-            [0, 0.20, 10, 10, 100, 40, 1],     # below conf_thresh -> dropped
-            [3, 0.90, 10, 50, 100, 80, 2],     # reference -> dropped
-            [0, 0.95, 10, 100, 200, 150, 5],   # text, order 5
-            [0, 0.70, 11, 101, 199, 149, 6],   # same-class NMS duplicate -> dropped
-            [2, 0.85, 20, 110, 80, 140, 4],    # inline_formula overlapping text > 0.5 -> dropped
-            [4, 0.92, 10, 10, 200, 80, 3],     # table, order 3 (comes before order 5)
-            [1, 0.99, 0, 0, 1000, 1000, 1],    # full-page background image > 0.93 -> dropped
-            [0, 0.80, 10, 200, 13, 210, 7],    # width < 6 -> dropped
+        # 2. 透视纠偏：绘制一个倾斜四边形（红TL -> 蓝TR -> 绿BR -> 白BL）并还原为正矩形
+        canvas = Image.new("RGB", (200, 200), color=(255, 255, 255))
+        draw = ImageDraw.Draw(canvas)
+        quad = ((40.0, 20.0), (160.0, 40.0), (140.0, 120.0), (20.0, 100.0))
+        draw.polygon(quad, fill=(220, 220, 220))
+        draw.ellipse((35, 15, 48, 28), fill=(255, 0, 0))    # TL red
+        draw.ellipse((152, 35, 165, 48), fill=(0, 0, 255))  # TR blue
+
+        geom_persp = PageGeometry(roll=8.0, confidence=0.99, shear=3.0)
+        warped = extract_region(canvas, (20, 20, 160, 120), quad=quad, geometry=geom_persp, rectify=True)
+        self.assertIsNotNone(warped)
+        self.assertGreater(warped.getpixel((2, 2))[0], 180)
+        self.assertGreater(warped.getpixel((warped.width - 3, 2))[2], 180)
+
+
+class TestLayoutV4(unittest.TestCase):
+    def test_page_geometry_rectify_modes(self):
+        self.assertEqual(PageGeometry(roll=0.5, confidence=0.99).rectify_mode, "none")
+        self.assertEqual(PageGeometry(roll=90.0, confidence=0.80).rectify_mode, "none")
+        self.assertEqual(PageGeometry(roll=90.2, confidence=0.99).rectify_mode, "rotate90")
+        self.assertEqual(PageGeometry(roll=-90.1, confidence=0.99).quadrant, 3)
+        self.assertEqual(PageGeometry(roll=5.0, confidence=0.99).rectify_mode, "perspective")
+        self.assertEqual(PageGeometry(roll=0.0, confidence=0.99, shear=2.5).rectify_mode, "perspective")
+        self.assertEqual(PageGeometry(roll=0.0, confidence=0.99, keystone_x=0.05).rectify_mode, "perspective")
+
+    def test_d2ro_sort_chains_and_cycle_prevention(self):
+        # 节点 0->1, 2->3 为两条后继链；全局优先级 2 应在 0 之前，同时存在反向噪声边 1->0 需防环
+        rel = np.array([
+            [0.0, 5.0, -4.0, -4.0],
+            [-5.0, 0.0, -4.0, -4.0],
+            [4.0, 4.0, 0.0, 5.0],
+            [4.0, 4.0, -5.0, 0.0],
         ], dtype=np.float32)
+        suc = np.array([
+            [-1e4, 8.0, -5.0, -5.0],
+            [3.0, -1e4, -5.0, -5.0],   # 1->0 低分噪声环边
+            [-5.0, -5.0, -1e4, 7.0],
+            [-5.0, -5.0, -5.0, -1e4],
+        ], dtype=np.float32)
+        self.assertEqual(d2ro_sort(rel, suc), [2, 3, 0, 1])
 
-        blocks = det.postprocess(raw, (1000, 1000))
-        self.assertEqual([b.label for b in blocks], ["table", "text"])
-        self.assertEqual(blocks[0].bbox, (10, 10, 200, 80))
-        self.assertEqual(blocks[1].bbox, (10, 100, 200, 150))
+    def test_postprocess_v4_quads_nms_and_d2ro(self):
+        labels = ("text", "image", "inline_formula", "reference", "table", "paragraph_title")
+        det = _make_dummy_detector(labels=labels, conf_thresh=0.35)
+
+        # 构造 7 个候选（V4 10 列输出：cls, score, 4 corners）
+        raw = np.array([
+            [0, 0.20, 10, 10, 100, 10, 100, 40, 10, 40],       # 0: 低于阈值
+            [3, 0.90, 10, 50, 100, 50, 100, 80, 10, 80],       # 1: reference -> 过滤
+            [0, 0.95, 10, 200, 200, 200, 200, 260, 10, 260],   # 2: text (D2RO 应排第 2)
+            [5, 0.65, 10, 200, 200, 200, 200, 260, 10, 260],   # 3: 同位置低分异类 NMS 重复 -> 剔除
+            [2, 0.85, 20, 210, 80, 210, 80, 250, 20, 250],     # 4: 与 text 重叠 >0.5 的 inline_formula -> 剔除
+            [4, 0.92, 10, 20, 200, 20, 200, 90, 10, 90],       # 5: table (D2RO 应排第 1)
+            [1, 0.99, 0, 0, 1000, 0, 1000, 1000, 0, 1000],     # 6: 整页大图背景 -> 过滤
+        ], dtype=np.float32)
+        qidx = np.arange(7, dtype=np.int64)
+        rel = np.zeros((7, 7), dtype=np.float32)
+        rel[5, 2] = 10.0
+        rel[2, 5] = -10.0
+        suc = np.full((7, 7), -10.0, dtype=np.float32)
+        np.fill_diagonal(suc, -1e4)
+        suc[5, 2] = 8.0
+        warp = np.array([[0.2, 0.99, 0.1, 0.0, 0.0]], dtype=np.float32)
+
+        res = det.postprocess(raw, (1000, 1000), query_indices=qidx, rel_logits=rel, suc_logits=suc, warp_params=warp)
+        self.assertEqual([b.label for b in res.blocks], ["table", "text"])
+        self.assertEqual(res.blocks[0].bbox, (10, 20, 200, 90))
+        self.assertEqual(res.blocks[1].bbox, (10, 200, 200, 260))
+        self.assertEqual(len(res.blocks[0].quad), 4)
+        self.assertEqual(res.geometry.rectify_mode, "none")
 
 
 if __name__ == "__main__":
