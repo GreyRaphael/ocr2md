@@ -250,7 +250,9 @@ version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "niquests" },
+    { name = "numpy" },
     { name = "onnxruntime" },
+    { name = "opencv-python" },
     { name = "pymupdf" },
     { name = "rapid-layout" },
 ]
@@ -258,7 +260,9 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "niquests", specifier = ">=3.20.1" },
+    { name = "numpy", specifier = ">=1.26.0" },
     { name = "onnxruntime", specifier = ">=1.27.0" },
+    { name = "opencv-python", specifier = ">=4.9.0" },
     { name = "pymupdf", specifier = ">=1.24.0" },
     { name = "rapid-layout", specifier = ">=1.2.1" },
 ]
