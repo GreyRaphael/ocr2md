@@ -122,10 +122,10 @@ def ensure_model(model_path: str | Path | None = None) -> Path:
         return target
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.tmp")
+    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     digest = hashlib.sha256()
     try:
-        with httpx2.Client(follow_redirects=True, timeout=180.0, trust_env=False) as client:
+        with httpx2.Client(follow_redirects=True, timeout=180.0) as client:
             with client.stream("GET", MODEL_URL) as resp:
                 resp.raise_for_status()
                 with tmp_path.open("wb") as f:
@@ -142,18 +142,6 @@ def ensure_model(model_path: str | Path | None = None) -> Path:
         raise
 
 
-def _box_iou_inclusive(box1: np.ndarray, box2: np.ndarray) -> float:
-    x1 = max(float(box1[0]), float(box2[0]))
-    y1 = max(float(box1[1]), float(box2[1]))
-    x2 = min(float(box1[2]), float(box2[2]))
-    y2 = min(float(box1[3]), float(box2[3]))
-    inter = max(0.0, x2 - x1 + 1.0) * max(0.0, y2 - y1 + 1.0)
-    area1 = max(0.0, float(box1[2]) - float(box1[0]) + 1.0) * max(0.0, float(box1[3]) - float(box1[1]) + 1.0)
-    area2 = max(0.0, float(box2[2]) - float(box2[0]) + 1.0) * max(0.0, float(box2[3]) - float(box2[1]) + 1.0)
-    union = area1 + area2 - inter
-    return inter / union if union > 0.0 else 0.0
-
-
 def _layout_nms(
     cls_ids: np.ndarray,
     scores: np.ndarray,
@@ -162,21 +150,23 @@ def _layout_nms(
     iou_diff: float = 0.98,
 ) -> list[int]:
     order = np.argsort(scores)[::-1]
+    areas = np.maximum(0.0, aabbs[:, 2] - aabbs[:, 0] + 1.0) * np.maximum(0.0, aabbs[:, 3] - aabbs[:, 1] + 1.0)
     keep: list[int] = []
     while order.size > 0:
         curr = int(order[0])
         keep.append(curr)
         if order.size == 1:
             break
-        curr_cls = cls_ids[curr]
-        curr_box = aabbs[curr]
-        remaining: list[int] = []
-        for idx in order[1:]:
-            i = int(idx)
-            thresh = iou_same if cls_ids[i] == curr_cls else iou_diff
-            if _box_iou_inclusive(curr_box, aabbs[i]) < thresh:
-                remaining.append(i)
-        order = np.array(remaining, dtype=order.dtype)
+        rest = order[1:]
+        xx1 = np.maximum(aabbs[curr, 0], aabbs[rest, 0])
+        yy1 = np.maximum(aabbs[curr, 1], aabbs[rest, 1])
+        xx2 = np.minimum(aabbs[curr, 2], aabbs[rest, 2])
+        yy2 = np.minimum(aabbs[curr, 3], aabbs[rest, 3])
+        inter = np.maximum(0.0, xx2 - xx1 + 1.0) * np.maximum(0.0, yy2 - yy1 + 1.0)
+        union = areas[curr] + areas[rest] - inter
+        iou = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0.0)
+        thresh = np.where(cls_ids[rest] == cls_ids[curr], iou_same, iou_diff)
+        order = rest[iou < thresh]
     return keep
 
 
@@ -300,7 +290,7 @@ class LayoutDetector:
 
     @staticmethod
     def preprocess(img: Image.Image) -> tuple[dict[str, np.ndarray], tuple[int, int]]:
-        rgb = img.convert("RGB")
+        rgb = img if img.mode == "RGB" else img.convert("RGB")
         orig_w, orig_h = rgb.size
         resized = rgb.resize(INPUT_SIZE, Image.Resampling.BICUBIC)
         # 保持与 PaddleX DETR 预处理一致的 BGR 通道顺序，归一化到 [0, 1]
@@ -432,6 +422,6 @@ class LayoutDetector:
 
 
 @lru_cache(maxsize=1)
-def get_detector(model_path: str | None = None, conf_thresh: float = 0.35) -> LayoutDetector:
+def get_detector(model_path: str | Path | None = None, conf_thresh: float = 0.35) -> LayoutDetector:
     """初始化并缓存全局唯一的 LayoutDetector 实例"""
     return LayoutDetector(model_path=model_path, conf_thresh=conf_thresh)

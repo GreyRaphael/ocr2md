@@ -17,8 +17,9 @@ def load_image(path: Path) -> Image.Image:
         has_alpha = img.mode in ("RGBA", "LA") or (img.mode == "P" and "transparency" in img.info)
         if has_alpha:
             rgba = img.convert("RGBA")
-            white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-            return Image.alpha_composite(white_bg, rgba).convert("RGB")
+            white_bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            white_bg.paste(rgba, mask=rgba.getchannel("A"))
+            return white_bg
         return img.convert("RGB")
 
 
@@ -85,19 +86,21 @@ def extract_region(
         tl, tr, br, bl = quad
         w_out = max(1, int(round(max(math.hypot(tr[0] - tl[0], tr[1] - tl[1]), math.hypot(br[0] - bl[0], br[1] - bl[1])))))
         h_out = max(1, int(round(max(math.hypot(bl[0] - tl[0], bl[1] - tl[1]), math.hypot(br[0] - tr[0], br[1] - tr[1])))))
-        dst_pts = [(0.0, 0.0), (float(w_out), 0.0), (float(w_out), float(h_out)), (0.0, float(h_out))]
-        try:
-            coeffs = _perspective_coeffs(dst_pts, quad)
-            warped = img.transform(
-                (w_out, h_out),
-                Image.Transform.PERSPECTIVE,
-                coeffs,
-                Image.Resampling.BICUBIC,
-                fillcolor=(255, 255, 255),
-            )
-            return _apply_quadrant_rotation(warped, geometry.quadrant)
-        except np.linalg.LinAlgError:
-            pass
+        max_dim = max(img.size) * 2
+        if w_out <= max_dim and h_out <= max_dim:
+            dst_pts = [(0.0, 0.0), (float(w_out), 0.0), (float(w_out), float(h_out)), (0.0, float(h_out))]
+            try:
+                coeffs = _perspective_coeffs(dst_pts, quad)
+                warped = img.transform(
+                    (w_out, h_out),
+                    Image.Transform.PERSPECTIVE,
+                    coeffs,
+                    Image.Resampling.BICUBIC,
+                    fillcolor=(255, 255, 255),
+                )
+                return _apply_quadrant_rotation(warped, geometry.quadrant)
+            except np.linalg.LinAlgError:
+                pass
 
     cropped = crop_box(img, bbox)
     if cropped is None:
@@ -121,10 +124,10 @@ def encode_crop_jpeg_b64(
     if cropped is None:
         return None
     if max_crop_side > 0 and max(cropped.size) > max_crop_side:
-        cropped = cropped.copy()
         cropped.thumbnail((max_crop_side, max_crop_side), Image.Resampling.LANCZOS)
     buf = BytesIO()
-    cropped.convert("RGB").save(buf, format="JPEG", quality=quality)
+    rgb = cropped if cropped.mode == "RGB" else cropped.convert("RGB")
+    rgb.save(buf, format="JPEG", quality=quality)
     encoded = base64.b64encode(buf.getvalue()).decode("utf-8")
     return f"data:image/jpeg;base64,{encoded}"
 

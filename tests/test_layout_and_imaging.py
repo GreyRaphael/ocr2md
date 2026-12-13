@@ -1,16 +1,27 @@
 import base64
+import hashlib
 from io import BytesIO
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
 import pymupdf
 
 from ocr2md.imaging import crop_box, encode_crop_jpeg_b64, extract_region, load_image, render_pdf_page, save_crop_png
-from ocr2md.layout import LABELS, LayoutBlock, LayoutDetector, PageGeometry, _filter_overlap_blocks, d2ro_sort
+from ocr2md.layout import (
+    LABELS,
+    LayoutBlock,
+    LayoutDetector,
+    PageGeometry,
+    _filter_overlap_blocks,
+    _layout_nms,
+    d2ro_sort,
+    ensure_model,
+)
 
 
 def _make_dummy_detector(labels: tuple[str, ...] = LABELS, conf_thresh: float = 0.35) -> LayoutDetector:
@@ -109,6 +120,12 @@ class TestImaging(unittest.TestCase):
         self.assertGreater(warped.getpixel((2, 2))[0], 180)
         self.assertGreater(warped.getpixel((warped.width - 3, 2))[2], 180)
 
+        # 3. 异常超大 quad 回退至 crop_box，防止分配超大图像内存
+        extreme_quad = ((0.0, 0.0), (1e6, 0.0), (1e6, 1e6), (0.0, 1e6))
+        fallback = extract_region(canvas, (10, 20, 60, 80), quad=extreme_quad, geometry=geom_persp, rectify=True)
+        self.assertIsNotNone(fallback)
+        self.assertEqual(fallback.size, (50, 60))
+
 
 class TestLayoutV4(unittest.TestCase):
     def test_page_geometry_rectify_modes(self):
@@ -178,6 +195,62 @@ class TestLayoutV4(unittest.TestCase):
             ("inline_formula", (10, 10, 90, 50)),
             ("text", (10, 100, 200, 150)),
         ])
+
+    def test_vectorized_layout_nms_same_and_diff_class_thresholds(self):
+        cls_ids = np.array([0, 0, 1, 1], dtype=np.float32)
+        scores = np.array([0.95, 0.80, 0.85, 0.70], dtype=np.float32)
+        aabbs = np.array([
+            [0.0, 0.0, 100.0, 100.0],  # 0: 最高分
+            [0.0, 0.0, 85.0, 85.0],    # 1: 与 0 同类，IoU ≈ 0.72 >= 0.6 -> 抑制
+            [0.0, 0.0, 90.0, 90.0],    # 2: 与 0 异类，IoU ≈ 0.81 < 0.98 -> 保留
+            [0.0, 0.0, 100.0, 100.0],  # 3: 与 0 异类，IoU = 1.0 >= 0.98 -> 抑制
+        ], dtype=np.float32)
+        self.assertEqual(_layout_nms(cls_ids, scores, aabbs, iou_same=0.6, iou_diff=0.98), [0, 2])
+
+    def test_ensure_model_downloads_with_pid_tmp_and_default_proxy_env(self):
+        payload = b"dummy-onnx-model-bytes"
+        expected_sha = hashlib.sha256(payload).hexdigest()
+        client_kwargs = {}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            def iter_bytes(self, chunk_size=1024):
+                yield payload
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                client_kwargs.update(kwargs)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def stream(self, method, url):
+                return FakeResp()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "pp_doc_layoutv4.onnx"
+            with (
+                patch.dict("os.environ", {}, clear=True),
+                patch("ocr2md.layout.DEFAULT_MODEL_PATH", target),
+                patch("ocr2md.layout.MODEL_SHA256", expected_sha),
+                patch("ocr2md.layout.httpx2.Client", FakeClient),
+            ):
+                resolved = ensure_model()
+            self.assertEqual(resolved, target)
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertNotIn("trust_env", client_kwargs)
+            self.assertEqual(list(Path(tmpdir).glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
